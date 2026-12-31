@@ -5,7 +5,7 @@ kompetisi): foto, video, peserta, hasil, cerita. Dikerjakan 17 kelompok: 6 kelom
 frontend+BFF (kelas Operating Systems) dan 11 kelompok backend (kelas Parallel & Distributed
 Computing).
 
-**Deadline: Rabu, 7 Januari 2027, 23:59 WIB.** Sebelum jam itu: PR tiap modul harus sudah
+**Deadline: Kamis, 7 Januari 2027, 23:59 WIB.** Sebelum jam itu: PR tiap modul harus sudah
 dibuka (dan Definition of Done-nya dibuktikan di Issue masing-masing — lihat
 `CONTRIBUTING.md`), dan **tiap anggota** sudah menulis refleksi individu sebagai komentar di
 Issue modulnya (lihat `SPEC.md` §12).
@@ -15,6 +15,8 @@ Issue modulnya (lihat `SPEC.md` §12).
    pembagian tugas per kelompok. Baca ini dulu sebelum menyentuh kode apapun.
 2. **`CLAUDE.md`** — status progress tiap modul.
 3. **`CONTRIBUTING.md`** — cara setup & kerja harian (commit, pull, definition of done).
+4. **[`docs/checkpoints/`](docs/checkpoints/)** — snapshot progress & action item berkala
+   (issue, PR, blocker) di titik waktu tertentu.
 
 ## Struktur
 ```
