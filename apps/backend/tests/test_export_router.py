@@ -24,7 +24,7 @@ def test_export_pdf_202_lalu_completed(client, monkeypatch):
     monkeypatch.setattr(service, "load_portfolio",
                         lambda pid: {"id": pid, "items": [{"ref_type": "story", "ref_id": str(i)} for i in range(10)]})
 
-    def fake_render(portfolio_id, output_path, on_progress, should_cancel):
+    def fake_render(portfolio_id, output_path, on_progress, should_cancel, **kwargs):
         for percent in (10, 50, 90):
             on_progress(percent)
         Path(output_path).write_bytes(b"%PDF-1.4 fake")
@@ -65,7 +65,7 @@ def test_render_tidak_mem_blokir_request_lain(client, monkeypatch):
                         lambda pid: {"id": pid, "items": [{"ref_type": "story", "ref_id": "1"}]})
     release = threading.Event()
 
-    def slow_render(portfolio_id, output_path, on_progress, should_cancel):
+    def slow_render(portfolio_id, output_path, on_progress, should_cancel, **kwargs):
         on_progress(10)
         release.wait(timeout=5)
         Path(output_path).write_bytes(b"%PDF-1.4 fake")

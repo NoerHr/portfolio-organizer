@@ -57,6 +57,12 @@ def load_portfolio(portfolio_id: str) -> dict:
         raise ExportError(501, "PORTFOLIO_NOT_READY",
                           "Modul Portfolio (PDC-5) belum selesai, export belum bisa mengambil data portfolio.",
                           {"portfolio_id": portfolio_id})
+    except Exception as exc:
+        # Kontrak DECIDED (docs/api/README.md): PDC-5 raise HTTPException(404)
+        if getattr(exc, "status_code", None) == 404:
+            raise ExportError(404, "PORTFOLIO_NOT_FOUND", "Portfolio tidak ditemukan.",
+                              {"portfolio_id": portfolio_id})
+        raise
     except KeyError:
         raise ExportError(404, "PORTFOLIO_NOT_FOUND", "Portfolio tidak ditemukan.",
                           {"portfolio_id": portfolio_id})
@@ -162,7 +168,7 @@ def get_job(job_id):
     return _manager().get_job(job_id)
 
 
-def render_pdf(portfolio_id, output_path, on_progress, should_cancel):
+def render_pdf(portfolio_id, output_path, on_progress, should_cancel, portfolio_data=None):
     """Panggil renderer.py; kirim on_progress/should_cancel hanya kalau
     signature-nya menerima (stub awal cuma 2 argumen)."""
     from app.export.renderer import render_portfolio_to_pdf
@@ -173,18 +179,21 @@ def render_pdf(portfolio_id, output_path, on_progress, should_cancel):
         kwargs["on_progress"] = on_progress
     if "should_cancel" in params:
         kwargs["should_cancel"] = should_cancel
+    if portfolio_data is not None and "portfolio_data" in params:
+        kwargs["portfolio_data"] = portfolio_data
     return render_portfolio_to_pdf(portfolio_id, str(output_path), **kwargs)
 
 
 _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pdf-export")
 
 
-def _run_job(job_id, portfolio_id, output_path: Path):
+def _run_job(job_id, portfolio_id, output_path: Path, portfolio_data=None):
     try:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         rendered = render_pdf(portfolio_id, output_path,
                    on_progress=lambda p: update_progress(job_id, p),
-                   should_cancel=lambda: is_cancel_requested(job_id))
+                   should_cancel=lambda: is_cancel_requested(job_id),
+                   portfolio_data=portfolio_data)
     except ExportCancelled:
         output_path.unlink(missing_ok=True)
         mark_cancelled(job_id)
@@ -218,5 +227,5 @@ def start_export(portfolio_id: str) -> str:
                           {"portfolio_id": portfolio_id})
     job_id = create_job("pdf_export")
     output_path = DATA_DIR / "exports" / f"{job_id}.pdf"
-    _executor.submit(_run_job, job_id, portfolio_id, output_path)
+    _executor.submit(_run_job, job_id, portfolio_id, output_path, portfolio)
     return job_id

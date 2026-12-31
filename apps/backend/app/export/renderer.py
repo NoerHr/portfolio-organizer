@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 from typing import Any, Callable
 from xml.sax.saxutils import escape
@@ -9,7 +10,9 @@ from xml.sax.saxutils import escape
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import cm
+from reportlab.lib.utils import ImageReader
 from reportlab.platypus import (
+    Image as RLImage,
     PageBreak,
     Paragraph,
     SimpleDocTemplate,
@@ -39,6 +42,41 @@ def _draw_page_number(canvas, doc) -> None:
 def _check_cancelled(should_cancel: CancelCheck | None, portfolio_id: str) -> None:
     if should_cancel and should_cancel():
         raise ExportCancelled(f"Export portfolio {portfolio_id} dibatalkan.")
+
+
+def _normalize_item(item: dict[str, Any]) -> dict[str, Any]:
+    """Samakan bentuk item kontrak PDC-5 {ref_type, ref_id, item_order, data}
+    (DECIDED di docs/api/README.md) dengan bentuk flat lama renderer."""
+    data = item.get("data") if isinstance(item.get("data"), dict) else {}
+    ref_type = item.get("ref_type") or item.get("type") or "item"
+    title = (
+        item.get("title") or data.get("title")
+        or {"story": "Cerita", "media": "Foto", "activity": "Kegiatan"}.get(ref_type, "Item")
+    )
+    return {
+        "ref_type": ref_type,
+        "ref_id": item.get("ref_id") or data.get("id") or item.get("id"),
+        "title": title,
+        "date": item.get("date") or data.get("date"),
+        "text": item.get("text") or item.get("story") or data.get("text")
+        or item.get("description") or data.get("description"),
+        "raw": item,
+    }
+
+
+def _media_flowable(prepared) -> tuple[list[Any], list[dict[str, Any]]]:
+    """PreparedMedia (media_layout) -> flowable Platypus, placeholder kalau gagal."""
+    if prepared is None or prepared.error or not prepared.image_bytes:
+        err = (prepared.error if prepared else None) or {
+            "code": "MEDIA_NOT_FOUND", "message": "Media tidak tersedia.", "details": {}}
+        label = "Media rusak" if err.get("code") == "MEDIA_CORRUPT" else "Media tidak tersedia"
+        return [Paragraph(f"[{label}]", getSampleStyleSheet()["Italic"])], [err]
+    max_w, max_h = A4[0] - 4 * cm, 12 * cm
+    scale = min(max_w / prepared.width, max_h / prepared.height, 1.0)
+    img = RLImage(ImageReader(io.BytesIO(prepared.image_bytes)),
+                  width=prepared.width * scale, height=prepared.height * scale)
+    img.hAlign = "CENTER"
+    return [img], []
 
 
 def render_portfolio_to_pdf(
@@ -95,42 +133,44 @@ def render_portfolio_to_pdf(
         story_flow.append(Paragraph(f"Tanggal: {_safe_text(portfolio['date'])}", subtitle_style))
     story_flow.append(PageBreak())
 
-    # 2. Loop setiap item (activity / story / media)
-    for idx, item in enumerate(items, start=1):
+    # 2. Decode foto paralel di muka (media_layout, process pool), urutan tetap.
+    normalized = [_normalize_item(it) for it in items]
+    prepared_by_idx: dict[int, Any] = {}
+    if media_builder is None:
+        media_idx = [i for i, it in enumerate(normalized) if it["ref_type"] == "media"]
+        if media_idx:
+            from app.export.media_layout import prepare_media_batch
+            prepared = prepare_media_batch([normalized[i]["raw"] for i in media_idx])
+            prepared_by_idx = dict(zip(media_idx, prepared))
+
+    # 3. Loop setiap item (activity / story / media)
+    for idx, item in enumerate(normalized, start=1):
         _check_cancelled(should_cancel, portfolio_id)
 
-        item_type = item.get("type", "item")
-        item_title = item.get("title") or f"Item {idx}"
-        story_flow.append(Paragraph(f"{_safe_text(item_title)} ({_safe_text(item_type)})", heading_style))
-
-        if item.get("date"):
+        story_flow.append(Paragraph(
+            f"{_safe_text(item['title'])} ({_safe_text(item['ref_type'])})", heading_style))
+        if item["date"]:
             story_flow.append(Paragraph(f"Tanggal: {_safe_text(item['date'])}", meta_style))
-
-        # Teks deskripsi activity atau narasi story
-        text = item.get("text") or item.get("story") or item.get("description")
-        if text:
-            story_flow.append(Paragraph(_safe_text(text), body_style))
+        if item["text"]:
+            # Paragraph ReportLab: newline jadi <br/> supaya paragraf tidak menyatu
+            story_flow.append(Paragraph(_safe_text(item["text"]).replace("\n", "<br/>"), body_style))
             story_flow.append(Spacer(1, 0.4 * cm))
 
-        # Hook untuk tugas Haikal (#3: Media & layout foto)
-        if media_builder is not None and item.get("media"):
+        if item["ref_type"] == "media":
             try:
-                media_nodes, media_errors = media_builder(item)
+                if media_builder is not None:
+                    media_nodes, media_errors = media_builder(item["raw"])
+                else:
+                    media_nodes, media_errors = _media_flowable(prepared_by_idx.get(idx - 1))
                 story_flow.extend(media_nodes)
                 errors.extend(media_errors)
             except Exception as exc:
-                errors.append({
-                    "item_id": item.get("id"),
-                    "code": "MEDIA_SKIPPED",
-                    "message": str(exc),
-                })
+                errors.append({"code": "MEDIA_SKIPPED", "message": str(exc),
+                               "details": {"media_id": item["ref_id"]}})
 
         story_flow.append(Spacer(1, 0.6 * cm))
-
-        # Sisakan 10% terakhir (90 -> 100) untuk tahap build file PDF
         if on_progress:
-            percent = int((idx / total) * 90)
-            on_progress(percent)
+            on_progress(int((idx / total) * 90))
 
     _check_cancelled(should_cancel, portfolio_id)
 
