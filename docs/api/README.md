@@ -16,6 +16,7 @@ Lihat `SPEC.md` §6 untuk pola umum job panjang & format error yang berlaku di S
 | Cek status job | `GET /jobs/{id}` | PDC-7 | TODO: contoh JSON |
 | Search | `GET /search?q=` | PDC-4 | TODO: contoh JSON |
 | Buat & isi portfolio | `POST /portfolios`, `POST /portfolios/{id}/items` | PDC-5 | TODO: contoh JSON |
+| Ambil portfolio terkurasi | `GET /portfolios/{id}` | PDC-5 | DECIDED: lihat contoh di bawah — dipakai PDC-6 (export PDF) & OS-4/OS-5 |
 | Export PDF (async) | `POST /export/pdf` | PDC-6 | TODO: contoh JSON |
 | Export package (async) | `POST /transfer/export` | PDC-8 | TODO: contoh JSON |
 | Import package (async) | `POST /transfer/import` | PDC-9 | TODO: contoh JSON |
@@ -68,3 +69,39 @@ file sementara yang sudah tersalin wajib dibersihkan (SPEC §6).
 
 **Ini draft, bukan kontrak final** — PDC-2 dan PDC-7 silakan sesuaikan field sesuai
 implementasi nyata, lalu PDC-11 pindahkan ke baris tabel di atas kalau sudah fix.
+
+### DECIDED — `GET /portfolios/{id}` (resolusi usulan PDC-6 di issue #11, diputuskan owner)
+
+PDC-6 (export PDF) mengusulkan format ini di issue #11 (29 Des) untuk cover & isi PDF;
+diputuskan dipakai apa adanya supaya PDC-6 tidak terblokir menunggu PDC-5 — PDC-5
+implementasikan sesuai ini, bukan dirunding ulang dari nol.
+
+Response (200):
+```json
+{
+  "id": "uuid-portfolio",
+  "title": "Judul Portfolio",
+  "items": [
+    { "ref_type": "story", "ref_id": "uuid-story", "item_order": 1,
+      "data": { "id": "uuid-story", "activity_id": "uuid-activity", "text": "isi cerita" } },
+    { "ref_type": "media", "ref_id": "uuid-media", "item_order": 2,
+      "data": { "id": "uuid-media", "activity_id": "uuid-activity", "path": "media/originals/.../foto.jpg" } },
+    { "ref_type": "activity", "ref_id": "uuid-activity", "item_order": 3,
+      "data": { "id": "uuid-activity", "type": "training", "title": "...", "date": "...", "description": "..." } }
+  ]
+}
+```
+
+Aturan:
+- `items` sudah terurut `item_order`, dan `data` sudah ter-resolve penuh (bukan cuma
+  `ref_id`) — story bawa `text`, media bawa `path`, activity bawa field lengkapnya.
+- `title` portfolio selalu ikut dikembalikan (dipakai PDC-6 untuk cover PDF).
+- Portfolio ada tapi kosong → `items: []`, **bukan error**. PDC-6 yang menolak export
+  dengan `EMPTY_PORTFOLIO` sebelum job dibuat, bukan PDC-5.
+- Portfolio tidak ditemukan → `GET /portfolios/{id}` balas `404` dengan format error standar
+  (`SPEC.md` §6), `code: "PORTFOLIO_NOT_FOUND"`. PDC-5 raise `HTTPException(404, ...)`
+  langsung di router, jangan return `None`/raise `KeyError` ke pemanggil.
+
+PDC-5 silakan implementasikan `apps/backend/app/routers/portfolios.py` sesuai ini. Kalau
+ada kendala teknis yang bikin kontrak ini perlu berubah, komentar di issue #11 — tapi
+defaultnya lanjut pakai yang ini, tidak perlu approval ulang dari PDC-6.
