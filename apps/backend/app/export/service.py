@@ -1,231 +1,303 @@
-"""PDC-6 (lead/integrator): orkestrasi export PDF.
-
-Jembatan antar modul, bukan render-nya sendiri:
-- Ambil Portfolio + items dari PDC-5 (app.routers.portfolios.get_portfolio).
-- Tolak portfolio kosong SEBELUM job dibuat (DoD Issue #12).
-- Buat job lewat PDC-7 (app.jobs.manager), jalankan renderer di thread
-  terpisah supaya request lain tidak terblokir, teruskan progress renderer
-  ke job, tandai completed/failed/cancelled.
-- Hasil PDF di DATA_DIR/exports/<job_id>.pdf, path-nya di result job
-  (dibaca client dari GET /jobs/{id} milik PDC-7).
-
-Kontrak anggota lain:
-- Renderer (orang 2/3): render_portfolio_to_pdf(portfolio_id, output_path,
-  on_progress=None, should_cancel=None) di renderer.py. Panggil
-  on_progress(persen) tiap item selesai (bertahap, bukan 0 -> 100), cek
-  should_cancel() di loop; kalau True berhenti + raise ExportCancelled.
-  Return boleh dict {"errors": [...]} untuk item yang gagal sebagian --
-  job tetap completed dengan daftar error itu di result (kontrak PDC-7).
-- Job (orang 4): selama PDC-7 masih stub, service jatuh ke job store
-  in-memory supaya endpoint bisa didemokan/dites. Begitu manager PDC-7
-  jadi, fallback tidak terpakai lagi tanpa mengubah router.
-"""
-import inspect
-import threading
-import uuid
-from concurrent.futures import ThreadPoolExecutor
+import logging
+import os
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from multiprocessing import get_context
+from multiprocessing.connection import Connection
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import BoundedSemaphore, Lock
+from time import monotonic
+from uuid import UUID
+
+from starlette.exceptions import HTTPException
 
 from app.db import DATA_DIR
+from app.jobs import manager
+from app.routers import portfolios
+
+log = logging.getLogger(__name__)
+_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pdf-export")
+_slots = BoundedSemaphore(6)
 
 
 class ExportError(Exception):
-    """Error format standar SPEC.md §6: {code, message, details}."""
-
-    def __init__(self, status_code, code, message, details=None):
+    def __init__(self, status_code: int, code: str, message: str, details: dict | None = None):
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.details = details or {}
 
-    def to_body(self):
+    def __reduce__(self):
+        return type(self), (self.status_code, self.code, self.message, self.details)
+
+    def to_body(self) -> dict:
         return {"code": self.code, "message": self.message, "details": self.details}
 
 
 class ExportCancelled(Exception):
-    """Di-raise renderer saat should_cancel() True di tengah render."""
+    pass
 
 
 def load_portfolio(portfolio_id: str) -> dict:
-    """Portfolio + items terurut dari PDC-5. Stub -> 501 jelas, bukan 500."""
-    from app.routers.portfolios import get_portfolio
-
+    details = {"portfolio_id": portfolio_id}
     try:
-        portfolio = get_portfolio(portfolio_id)
-    except NotImplementedError:
-        raise ExportError(501, "PORTFOLIO_NOT_READY",
-                          "Modul Portfolio (PDC-5) belum selesai, export belum bisa mengambil data portfolio.",
-                          {"portfolio_id": portfolio_id})
+        portfolio = portfolios.get_portfolio(portfolio_id)
+    except NotImplementedError as exc:
+        raise ExportError(501, "PORTFOLIO_NOT_READY", "PDC-5 belum tersedia.", details) from exc
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise ExportError(
+                404, "PORTFOLIO_NOT_FOUND", "Portofolio tidak ditemukan.", details
+            ) from exc
+        raise ExportError(
+            exc.status_code, "PORTFOLIO_ERROR", "Portofolio tidak bisa dibaca.", details
+        ) from exc
     except Exception as exc:
-        # Kontrak DECIDED (docs/api/README.md): PDC-5 raise HTTPException(404)
-        if getattr(exc, "status_code", None) == 404:
-            raise ExportError(404, "PORTFOLIO_NOT_FOUND", "Portfolio tidak ditemukan.",
-                              {"portfolio_id": portfolio_id})
-        raise
-    except KeyError:
-        raise ExportError(404, "PORTFOLIO_NOT_FOUND", "Portfolio tidak ditemukan.",
-                          {"portfolio_id": portfolio_id})
-    if not portfolio:
-        raise ExportError(404, "PORTFOLIO_NOT_FOUND", "Portfolio tidak ditemukan.",
-                          {"portfolio_id": portfolio_id})
+        log.exception("Gagal membaca portofolio %s", portfolio_id)
+        raise ExportError(
+            503, "PORTFOLIO_UNAVAILABLE", "Gagal memuat portofolio.", details
+        ) from exc
+
+    if (
+        not isinstance(portfolio, dict)
+        or portfolio.get("id") != portfolio_id
+        or not isinstance(portfolio.get("title"), str)
+        or not isinstance(portfolio.get("items"), list)
+        or not all(isinstance(item, dict) for item in portfolio["items"])
+    ):
+        raise ExportError(502, "INVALID_PORTFOLIO", "Format data portofolio tidak valid.", details)
     return portfolio
 
 
-class _InMemoryJobs:
-    """Fallback sementara, BUKAN pengganti PDC-7: hilang saat restart dan
-    tidak terbaca GET /jobs/{id}. Hanya agar endpoint bisa jalan/dites."""
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._jobs = {}
-
-    def create(self, job_type):
-        job_id = str(uuid.uuid4())
-        with self._lock:
-            self._jobs[job_id] = {"id": job_id, "type": job_type, "status": "queued",
-                                  "progress": 0, "result": None, "error": None,
-                                  "cancel_requested": False}
-        return job_id
-
-    def update(self, job_id, **fields):
-        with self._lock:
-            if job_id in self._jobs:
-                self._jobs[job_id].update(fields)
-
-    def get(self, job_id):
-        with self._lock:
-            if job_id not in self._jobs:
-                raise KeyError(job_id)
-            return dict(self._jobs[job_id])
-
-    def __contains__(self, job_id):
-        with self._lock:
-            return job_id in self._jobs
+class LibraryChanged(Exception):
+    pass
 
 
-_memory_jobs = _InMemoryJobs()
+class JobProgress:
+    def __init__(self, job_id: str, library: os.stat_result):
+        self.job_id = job_id
+        self._library = library
+        self._lock = Lock()
+        self._last = -1
+        self._closed = False
+        self._next_check = 0.0
 
-
-def _manager():
-    from app.jobs import manager
-    return manager
-
-
-def create_job(job_type="pdf_export"):
-    try:
-        return _manager().create_job(job_type)
-    except NotImplementedError:
-        return _memory_jobs.create(job_type)
-
-
-def _is_memory_job(job_id):
-    return job_id in _memory_jobs
-
-
-def update_progress(job_id, percent):
-    percent = max(0, min(100, int(percent)))
-    if _is_memory_job(job_id):
-        _memory_jobs.update(job_id, status="running", progress=percent)
-    else:
-        _manager().update_progress(job_id, percent)
-
-
-def mark_completed(job_id, result):
-    if _is_memory_job(job_id):
-        _memory_jobs.update(job_id, status="completed", progress=100, result=result)
-    else:
-        _manager().mark_completed(job_id, result)
-
-
-def mark_failed(job_id, error):
-    if _is_memory_job(job_id):
-        _memory_jobs.update(job_id, status="failed", error=error)
-    else:
-        _manager().mark_failed(job_id, error)
-
-
-def mark_cancelled(job_id):
-    if _is_memory_job(job_id):
-        _memory_jobs.update(job_id, status="cancelled")
-    else:
-        _manager().mark_cancelled(job_id)
-
-
-def is_cancel_requested(job_id):
-    if _is_memory_job(job_id):
-        return bool(_memory_jobs.get(job_id)["cancel_requested"])
-    try:
-        return bool(_manager().is_cancel_requested(job_id))
-    except NotImplementedError:
+    def should_cancel(self) -> bool:
+        now = monotonic()
+        if now < self._next_check:
+            return False
+        self.check_library()
+        if manager.is_cancel_requested(self.job_id):
+            return True
+        self._next_check = now + 0.05
         return False
 
+    def check_library(self) -> None:
+        try:
+            current = DATA_DIR.stat()
+        except FileNotFoundError as exc:
+            raise LibraryChanged from exc
+        if not os.path.samestat(self._library, current):
+            raise LibraryChanged
 
-def get_job(job_id):
-    """Untuk test/internal. Client membaca lewat GET /jobs/{id} (PDC-7)."""
-    if _is_memory_job(job_id):
-        return _memory_jobs.get(job_id)
-    return _manager().get_job(job_id)
+    def check_cancelled(self) -> None:
+        self.check_library()
+        if manager.is_cancel_requested(self.job_id):
+            raise ExportCancelled
+
+    def check_active(self) -> None:
+        self.check_cancelled()
+        try:
+            job = manager.get_job(self.job_id)
+        except KeyError as exc:
+            raise LibraryChanged from exc
+        if job["type"] != "pdf_export" or job["status"] != "running":
+            raise LibraryChanged
+        if job["cancel_requested"]:
+            raise ExportCancelled
+
+    def update(self, percent: int) -> None:
+        with self._lock:
+            value = min(99, int(percent))
+            if self._closed or value <= self._last:
+                return
+            self.check_cancelled()
+            manager.update_progress(self.job_id, value)
+            self._last = value
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
 
 
-def render_pdf(portfolio_id, output_path, on_progress, should_cancel, portfolio_data=None):
-    """Panggil renderer.py; kirim on_progress/should_cancel hanya kalau
-    signature-nya menerima (stub awal cuma 2 argumen)."""
+def _render_in_process(
+    portfolio_id: str, output_path: str, portfolio: dict, channel: Connection, stop
+) -> None:
     from app.export.renderer import render_portfolio_to_pdf
 
-    params = inspect.signature(render_portfolio_to_pdf).parameters
-    kwargs = {}
-    if "on_progress" in params:
-        kwargs["on_progress"] = on_progress
-    if "should_cancel" in params:
-        kwargs["should_cancel"] = should_cancel
-    if portfolio_data is not None and "portfolio_data" in params:
-        kwargs["portfolio_data"] = portfolio_data
-    return render_portfolio_to_pdf(portfolio_id, str(output_path), **kwargs)
+    last = 0
+
+    def report(percent: int) -> None:
+        nonlocal last
+        if percent > last:
+            channel.send(percent)
+            last = percent
+
+    with channel:
+        try:
+            result = render_portfolio_to_pdf(
+                portfolio_id, output_path, report, stop.is_set, portfolio_data=portfolio
+            )
+        except (ExportError, ExportCancelled, OSError) as exc:
+            result = exc
+        except Exception:
+            log.exception("Gagal membuat PDF untuk portofolio %s", portfolio_id)
+            result = RuntimeError("Gagal membuat PDF")
+        if not stop.is_set():
+            channel.send(result)
 
 
-_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pdf-export")
+def render_pdf(
+    portfolio_id: str,
+    output_path: Path,
+    on_progress: Callable[[int], None],
+    should_cancel: Callable[[], bool],
+    portfolio_data: dict,
+) -> dict:
+    context = get_context("spawn")
+    stop = context.Event()
+    control, worker = context.Pipe(duplex=False)
+    process = context.Process(
+        target=_render_in_process,
+        args=(portfolio_id, str(output_path), portfolio_data, worker, stop),
+    )
+    with control, worker:
+        process.start()
+        worker.close()
+        try:
+            while True:
+                if should_cancel():
+                    raise ExportCancelled
+                if not control.poll(0.05):
+                    continue
+                message = control.recv()
+                if isinstance(message, Exception):
+                    raise message
+                if isinstance(message, dict):
+                    return message
+                on_progress(message)
+        finally:
+            stop.set()
+            control.close()
+            process.join()
+            process.close()
 
 
-def _run_job(job_id, portfolio_id, output_path: Path, portfolio_data=None):
+def _render_and_publish(progress: JobProgress, portfolio: dict) -> None:
+    progress.update(0)
+    root = DATA_DIR.resolve()
+    folder = root / "exports"
+    if folder.resolve() != folder:
+        raise OSError("Folder ekspor tidak valid")
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"{UUID(progress.job_id)}.pdf"
+    with TemporaryDirectory(prefix=f".pdf-{progress.job_id}-", dir=root.parent) as stage:
+        partial = Path(stage) / "output.part"
+        try:
+            rendered = render_pdf(
+                portfolio["id"], partial, progress.update, progress.should_cancel, portfolio
+            )
+        finally:
+            progress.close()
+        result = {"path": target.relative_to(root).as_posix(), "errors": rendered["errors"]}
+        progress.check_active()
+        if folder.resolve() != folder:
+            raise OSError("Lokasi folder ekspor berubah")
+        partial.replace(target)
     try:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        rendered = render_pdf(portfolio_id, output_path,
-                   on_progress=lambda p: update_progress(job_id, p),
-                   should_cancel=lambda: is_cancel_requested(job_id),
-                   portfolio_data=portfolio_data)
+        progress.check_active()
+        manager.mark_completed(progress.job_id, result)
+    except Exception:
+        progress.check_library()
+        target.unlink(missing_ok=True)
+        raise
+
+
+def _run_job(job_id: str, portfolio: dict, library: os.stat_result) -> None:
+    progress = JobProgress(job_id, library)
+    try:
+        _render_and_publish(progress, portfolio)
+        return
+    except LibraryChanged:
+        log.warning("Ekspor %s dihentikan karena folder data atau job berubah", job_id)
+        return
     except ExportCancelled:
-        output_path.unlink(missing_ok=True)
-        mark_cancelled(job_id)
-    except NotImplementedError:
-        output_path.unlink(missing_ok=True)
-        mark_failed(job_id, {"code": "RENDERER_NOT_READY",
-                             "message": "Renderer PDF (PDC-6) belum selesai diimplementasikan.",
-                             "details": {"portfolio_id": portfolio_id}})
-    except Exception as exc:  # job gagal tidak boleh menjatuhkan backend
-        output_path.unlink(missing_ok=True)
-        mark_failed(job_id, {"code": "PDF_EXPORT_FAILED",
-                             "message": f"Export PDF gagal: {exc}",
-                             "details": {"portfolio_id": portfolio_id}})
+        error = None
+    except ExportError as exc:
+        error = exc.to_body()
+    except Exception as exc:
+        log.exception("Gagal membuat PDF untuk job %s", job_id)
+        code = "PDF_WRITE_FAILED" if isinstance(exc, OSError) else "PDF_EXPORT_FAILED"
+        error = {
+            "code": code,
+            "message": "PDF gagal dibuat.",
+            "details": {"portfolio_id": portfolio["id"]},
+        }
+
+    try:
+        progress.check_library()
+    except LibraryChanged:
+        log.warning("Folder data berubah sebelum job %s selesai", job_id)
+        return
+    if error is None:
+        manager.mark_cancelled(job_id)
     else:
-        result = {"path": str(output_path)}
-        if isinstance(rendered, dict) and rendered.get("errors"):
-            result["errors"] = rendered["errors"]
-        mark_completed(job_id, result)
+        manager.mark_failed(job_id, error)
+
+
+def _release_slot(future: Future) -> None:
+    _slots.release()
+    if exc := future.exception():
+        log.error("PDC-7 gagal menyimpan status akhir ekspor", exc_info=exc)
 
 
 def start_export(portfolio_id: str) -> str:
-    """Validasi -> buat job -> render di thread terpisah -> return job_id.
-
-    Portfolio kosong ditolak SEBELUM job dibuat, dan fungsi ini kembali
-    segera (router membalas 202) tanpa menunggu render selesai.
-    """
+    try:
+        library = DATA_DIR.stat()
+    except FileNotFoundError:
+        library = None
+    except OSError as exc:
+        raise ExportError(503, "DATA_UNAVAILABLE", "Folder data tidak bisa dibaca.") from exc
     portfolio = load_portfolio(portfolio_id)
-    if len(portfolio.get("items") or []) == 0:
-        raise ExportError(422, "EMPTY_PORTFOLIO",
-                          "Portfolio kosong (0 item), tidak ada yang bisa di-export ke PDF.",
-                          {"portfolio_id": portfolio_id})
-    job_id = create_job("pdf_export")
-    output_path = DATA_DIR / "exports" / f"{job_id}.pdf"
-    _executor.submit(_run_job, job_id, portfolio_id, output_path, portfolio)
+    if not portfolio["items"]:
+        raise ExportError(
+            422,
+            "EMPTY_PORTFOLIO",
+            "Portofolio masih kosong. Tambahkan item sebelum mengekspor.",
+            {"portfolio_id": portfolio_id},
+        )
+    if not _slots.acquire(blocking=False):
+        raise ExportError(503, "EXPORT_BUSY", "Antrean ekspor penuh. Coba lagi nanti.")
+    job_id = None
+    try:
+        if library is None:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            library = DATA_DIR.stat()
+        elif not os.path.samestat(library, DATA_DIR.stat()):
+            raise RuntimeError("Folder data berubah saat memuat portofolio")
+        job_id = manager.create_job("pdf_export")
+        future = _executor.submit(_run_job, job_id, portfolio, library)
+    except NotImplementedError as exc:
+        _slots.release()
+        raise ExportError(501, "JOB_NOT_READY", "PDC-7 belum tersedia.") from exc
+    except Exception as exc:
+        _slots.release()
+        log.exception("Gagal memulai job ekspor")
+        error = ExportError(503, "JOB_UNAVAILABLE", "Job ekspor tidak dapat dimulai.")
+        if job_id is not None:
+            manager.mark_failed(job_id, error.to_body())
+        raise error from exc
+    future.add_done_callback(_release_slot)
     return job_id

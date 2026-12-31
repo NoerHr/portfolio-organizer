@@ -1,33 +1,58 @@
-"""PDC-6 (lead/integrator): endpoint export PDF.
+from uuid import UUID
 
-POST /export/pdf -> 202 {job_id} segera, render jalan async di service.py.
-Client polling GET /jobs/{job_id} (PDC-7) untuk progress + path hasil.
-"""
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, field_validator
+from fastapi.routing import APIRoute
+from pydantic import BaseModel
 
 from app.export import service
 
-router = APIRouter(prefix="/export", tags=["export"])
-
 
 class ExportIn(BaseModel):
-    portfolio_id: str
-
-    @field_validator("portfolio_id")
-    @classmethod
-    def _not_blank(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("portfolio_id tidak boleh kosong")
-        return value
+    portfolio_id: UUID
 
 
-@router.post("/pdf", status_code=202)
+class ExportAccepted(BaseModel):
+    job_id: UUID
+
+
+class ExportFailure(BaseModel):
+    code: str
+    message: str
+    details: dict
+
+
+class ExportRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def handle(request: Request):
+            try:
+                return await handler(request)
+            except RequestValidationError:
+                return JSONResponse(
+                    status_code=422,
+                    content={
+                        "code": "INVALID_REQUEST",
+                        "message": "portfolio_id harus berupa UUID.",
+                        "details": {"field": "portfolio_id"},
+                    },
+                )
+            except service.ExportError as exc:
+                return JSONResponse(status_code=exc.status_code, content=exc.to_body())
+
+        return handle
+
+
+router = APIRouter(prefix="/export", tags=["export"], route_class=ExportRoute)
+
+
+@router.post(
+    "/pdf",
+    status_code=202,
+    response_model=ExportAccepted,
+    responses={code: {"model": ExportFailure} for code in (404, 422, 501, 502, 503)},
+)
 def export_pdf(payload: ExportIn):
-    try:
-        job_id = service.start_export(payload.portfolio_id)
-    except service.ExportError as exc:
-        return JSONResponse(status_code=exc.status_code, content=exc.to_body())
-    return {"job_id": job_id, "status": "queued"}
+    return {"job_id": service.start_export(str(payload.portfolio_id))}

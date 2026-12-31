@@ -1,45 +1,44 @@
-# PDC-6 — PDF Export Engine
+# [PDC-6] PDF Export Engine
 
-Render 1 `Portfolio` terkurasi jadi 1 file PDF, dipicu lewat Job (PDC-7) karena bisa lama.
+Kirim `POST /export/pdf` dengan body `{"portfolio_id":"<uuid>"}`. Backend mengambil judul dan daftar item dari [PDC-5](https://github.com/drestanto/portfolio-organizer/issues/11#issuecomment-8242288428) sebelum membuat job.
 
-## Langkah implementasi
+- `404 PORTFOLIO_NOT_FOUND` jika ID portofolio tidak ditemukan.
+- `422 EMPTY_PORTFOLIO` jika portofolio masih kosong.
+- `501` jika PDC-5 atau PDC-7 belum tersedia. Mock hanya dipakai saat tes.
 
-### 1. Tambahkan dependency
-```
-# apps/backend/requirements.txt
-reportlab
-```
+Kalau datanya valid, backend membuat job `pdf_export` lewat [PDC-7](https://github.com/drestanto/portfolio-organizer/issues/13) dan langsung membalas `202 {"job_id":"<uuid>"}`. Klien tidak perlu menunggu PDF selesai dibuat.
 
-### 2. Renderer (`renderer.py`)
-```python
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfgen import canvas
+## Proses ekspor
 
-def render_portfolio_to_pdf(portfolio_id: str, output_path: str, on_progress=None) -> None:
-    portfolio = get_portfolio(portfolio_id)  # dari app.routers.portfolios (PDC-5)
-    c = canvas.Canvas(output_path, pagesize=A4)
-    total = len(portfolio["items"])
-    for i, item in enumerate(portfolio["items"]):
-        if item["ref_type"] == "story":
-            c.drawString(50, 750, item["data"]["text"][:500])
-        elif item["ref_type"] == "media":
-            rendition_path = get_preview_path(item["ref_id"])  # dari PDC-3
-            c.drawImage(rendition_path, 50, 300, width=500, preserveAspectRatio=True)
-        c.showPage()
-        if on_progress:
-            on_progress(int((i + 1) / total * 100))
-    c.save()
-```
+ReportLab menyusun sampul, aktivitas, foto, dan cerita di halaman A4 sesuai urutan item di portofolio. Untuk menghitung jumlah halaman, renderer cukup memakai ukuran tiap foto. Foto baru dimasukkan saat PDF dibuat.
 
-### 3. Endpoint async (`router.py`, daftarkan di `app/main.py`)
-```python
-@router.post("/pdf")
-def export_pdf(payload: ExportIn):
-    job_id = create_job("pdf_export")
-    output_path = str(DATA_DIR / "exports" / f"{job_id}.pdf")
-    # jalankan render_portfolio_to_pdf di thread/process terpisah, update_progress(job_id, ...)
-    # lewat callback on_progress, mark_completed(job_id, {"path": output_path}) setelah selesai
-    return {"job_id": job_id}
-```
+Renderer memakai foto versi `print` dari [PDC-3](https://github.com/drestanto/portfolio-organizer/issues/9) di `media/renditions/print/<ref_id>.jpg`. Kalau file hilang atau rusak, renderer mencoba versi `preview`. Jika keduanya gagal dibaca, foto dilewati dan alasannya dicatat di `result.errors`. Ekspor tetap berjalan untuk item lainnya. Jika semua item gagal dimuat, status job menjadi `failed`.
 
-Definition of Done untuk modul ini ada di GitHub Issue-nya masing-masing (lihat SPEC.md §11 untuk link issue tiap modul), bukan di file ini.
+Cek status lewat `GET /jobs/{job_id}` setiap 0,5–1 detik. Progres naik setiap kali satu halaman selesai, sampai 99%. Setelah PDF selesai ditulis, backend memindahkan file ke `data/exports/` lalu menandai job sebagai `completed` (100%). Nilai `result.path` dihitung dari folder `data/`, misalnya `exports/<job_id>.pdf`.
+
+Untuk membatalkan ekspor, kirim `POST /jobs/{job_id}/cancel`. Status job berubah menjadi `cancelled` setelah proses berhenti dan file sementara dihapus.
+
+## Penerapan PDC (SPEC §8)
+
+- **Process pool.** Setiap ekspor memakai maksimal empat worker untuk menyiapkan foto secara paralel. Satu proses menyusun halaman sesuai urutan di portofolio, terlepas dari foto mana yang selesai lebih dulu.
+- **Satu mesin.** Database dan foto ada di komputer pengguna. Ekspor bisa berjalan tanpa internet atau server tambahan. Setiap proses backend bisa menjalankan dua ekspor sekaligus dan menampung empat lagi di antrean.
+- **FTS5.** Indeks FTS5 di PDC-4 mencatat dokumen mana saja yang memuat tiap kata. Untuk sekitar 30.000 file media, pencarian cukup lewat indeks ini tanpa memeriksa semua dokumen atau membagi tugas ke beberapa proses. PDC-6 langsung memakai daftar item dari PDC-5.
+- **SQLite dan WAL.** Di SQLite, hanya satu proses yang bisa menulis ke database pada satu waktu. Dengan WAL, backend tetap bisa membaca data saat proses impor sedang menulis. Hanya proses utama yang mengirim progres ke PDC-7. Sebelum menyimpan PDF, backend mengecek ulang folder data dan job untuk mencegah file masuk ke folder yang salah saat [impor paket](https://github.com/drestanto/portfolio-organizer/issues/15#issuecomment-8220229644).
+
+## Benchmark
+
+Jalankan `python -m app.export.media_layout --benchmark` dari `apps/backend`.
+
+Data uji berisi 300 aktivitas selama 2022–2026 dan 30.000 foto JPEG. Setiap pengujian mengekspor 48 foto yang sama ke satu PDF. Resolusi foto yang dipilih 1.920 × 1.200 piksel. Foto lainnya berukuran 32 × 24 piksel.
+
+Benchmark dijalankan di Linux dengan Python 3.12. Ekspor diuji dengan 1, 2, dan 4 worker. Jumlah CPU dibatasi sesuai jumlah worker. Tiap konfigurasi dijalankan tiga kali secara bergiliran. Tabel di bawah ini menampilkan median waktu tiap tahap dan median waktu total.
+
+| Worker | Persiapan foto (detik) | Penyusunan PDF (detik) | Total (detik) | Speedup (T1/Tn) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,8690 | 2,8965 | 4,7656 | 1,00× |
+| 2 | 1,0881 | 2,4904 | 3,6029 | 1,32× |
+| 4 | 0,7885 | 2,6876 | 3,4761 | 1,37× |
+
+Waktu total dihitung sejak process pool dibuat sampai PDF selesai ditulis. Pembuatan data uji, request HTTP, dan waktu tunggu di antrean tidak ikut dihitung.
+
+Dengan empat worker, persiapan foto 2,37× lebih cepat dibandingkan dengan satu worker. Halaman PDF tetap disusun satu per satu. Waktu ekspor turun dari 4,77 detik menjadi 3,48 detik (speedup 1,37×).
