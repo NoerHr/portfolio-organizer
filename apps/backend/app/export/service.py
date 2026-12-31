@@ -6,7 +6,7 @@ from multiprocessing import get_context
 from multiprocessing.connection import Connection
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import BoundedSemaphore, Lock
+from threading import Lock
 from time import monotonic
 from uuid import UUID
 
@@ -17,8 +17,11 @@ from app.jobs import manager
 from app.routers import portfolios
 
 log = logging.getLogger(__name__)
-_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pdf-export")
-_slots = BoundedSemaphore(6)
+
+_MAX_ACTIVE_EXPORTS = 2
+_CANCEL_POLL_SECONDS = 0.05
+
+_executor = ThreadPoolExecutor(max_workers=_MAX_ACTIVE_EXPORTS, thread_name_prefix="pdf-export")
 
 
 class ExportError(Exception):
@@ -37,6 +40,10 @@ class ExportError(Exception):
 
 
 class ExportCancelled(Exception):
+    pass
+
+
+class LibraryChanged(Exception):
     pass
 
 
@@ -71,27 +78,23 @@ def load_portfolio(portfolio_id: str) -> dict:
     return portfolio
 
 
-class LibraryChanged(Exception):
-    pass
-
-
 class JobProgress:
     def __init__(self, job_id: str, library: os.stat_result):
         self.job_id = job_id
         self._library = library
         self._lock = Lock()
-        self._last = -1
+        self._last_percent = -1
         self._closed = False
-        self._next_check = 0.0
+        self._next_cancel_check = 0.0
 
     def should_cancel(self) -> bool:
         now = monotonic()
-        if now < self._next_check:
+        if now < self._next_cancel_check:
             return False
         self.check_library()
         if manager.is_cancel_requested(self.job_id):
             return True
-        self._next_check = now + 0.05
+        self._next_cancel_check = now + _CANCEL_POLL_SECONDS
         return False
 
     def check_library(self) -> None:
@@ -121,11 +124,11 @@ class JobProgress:
     def update(self, percent: int) -> None:
         with self._lock:
             value = min(99, int(percent))
-            if self._closed or value <= self._last:
+            if self._closed or value <= self._last_percent:
                 return
             self.check_cancelled()
             manager.update_progress(self.job_id, value)
-            self._last = value
+            self._last_percent = value
 
     def close(self) -> None:
         with self._lock:
@@ -137,13 +140,13 @@ def _render_in_process(
 ) -> None:
     from app.export.renderer import render_portfolio_to_pdf
 
-    last = 0
+    last_percent = 0
 
     def report(percent: int) -> None:
-        nonlocal last
-        if percent > last:
+        nonlocal last_percent
+        if percent > last_percent:
             channel.send(percent)
-            last = percent
+            last_percent = percent
 
     with channel:
         try:
@@ -168,21 +171,21 @@ def render_pdf(
 ) -> dict:
     context = get_context("spawn")
     stop = context.Event()
-    control, worker = context.Pipe(duplex=False)
+    receiver, sender = context.Pipe(duplex=False)
     process = context.Process(
         target=_render_in_process,
-        args=(portfolio_id, str(output_path), portfolio_data, worker, stop),
+        args=(portfolio_id, str(output_path), portfolio_data, sender, stop),
     )
-    with control, worker:
+    with receiver, sender:
         process.start()
-        worker.close()
+        sender.close()
         try:
             while True:
                 if should_cancel():
                     raise ExportCancelled
-                if not control.poll(0.05):
+                if not receiver.poll(_CANCEL_POLL_SECONDS):
                     continue
-                message = control.recv()
+                message = receiver.recv()
                 if isinstance(message, Exception):
                     raise message
                 if isinstance(message, dict):
@@ -190,7 +193,7 @@ def render_pdf(
                 on_progress(message)
         finally:
             stop.set()
-            control.close()
+            receiver.close()
             process.join()
             process.close()
 
@@ -257,8 +260,7 @@ def _run_job(job_id: str, portfolio: dict, library: os.stat_result) -> None:
         manager.mark_failed(job_id, error)
 
 
-def _release_slot(future: Future) -> None:
-    _slots.release()
+def _log_worker_error(future: Future) -> None:
     if exc := future.exception():
         log.error("PDC-7 gagal menyimpan status akhir ekspor", exc_info=exc)
 
@@ -278,8 +280,7 @@ def start_export(portfolio_id: str) -> str:
             "Portofolio masih kosong. Tambahkan item sebelum mengekspor.",
             {"portfolio_id": portfolio_id},
         )
-    if not _slots.acquire(blocking=False):
-        raise ExportError(503, "EXPORT_BUSY", "Antrean ekspor penuh. Coba lagi nanti.")
+
     job_id = None
     try:
         if library is None:
@@ -290,14 +291,12 @@ def start_export(portfolio_id: str) -> str:
         job_id = manager.create_job("pdf_export")
         future = _executor.submit(_run_job, job_id, portfolio, library)
     except NotImplementedError as exc:
-        _slots.release()
         raise ExportError(501, "JOB_NOT_READY", "PDC-7 belum tersedia.") from exc
     except Exception as exc:
-        _slots.release()
         log.exception("Gagal memulai job ekspor")
         error = ExportError(503, "JOB_UNAVAILABLE", "Job ekspor tidak dapat dimulai.")
         if job_id is not None:
             manager.mark_failed(job_id, error.to_body())
         raise error from exc
-    future.add_done_callback(_release_slot)
+    future.add_done_callback(_log_worker_error)
     return job_id

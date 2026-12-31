@@ -1,14 +1,11 @@
 import io
-from unittest.mock import MagicMock
+from functools import partial
 
 import pytest
 from PIL import Image
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfgen import canvas
 
+from app.export import renderer
 from app.export.media_layout import (
-    draw_media_item,
-    draw_prepared_media,
     fit_image_box,
     prepare_media_batch,
     prepare_media_item,
@@ -27,8 +24,8 @@ def _img(path, size=(40, 20), color="red", exif_orientation=None):
         im.save(path, "JPEG")
 
 
-def _item(**kw):
-    return {"ref_type": "media", "ref_id": "m1", "data": {"id": "m1", **kw}}
+def _item(media_id="m1", **data):
+    return {"ref_type": "media", "ref_id": media_id, "data": {"id": media_id, **data}}
 
 
 def test_prioritas_print_lalu_preview_tanpa_original(tmp_path):
@@ -38,7 +35,7 @@ def test_prioritas_print_lalu_preview_tanpa_original(tmp_path):
         "media/originals/ab/m1.jpg",
     ):
         _img(tmp_path / rel)
-    item = _item(original_path="media/originals/ab/m1.jpg")
+    item = _item(path="media/originals/ab/m1.jpg")
 
     assert resolve_media_path(item, tmp_path)[0].parent.name == "print"
     (tmp_path / "media/renditions/print/m1.jpg").unlink()
@@ -60,22 +57,23 @@ def test_thumbnail_tidak_pernah_dipilih(tmp_path, tier):
     assert path is None and err["code"] == "MEDIA_NOT_FOUND"
 
 
-def test_rendition_dari_field_renditions(tmp_path):
+def test_rendition_lain_tidak_menggantikan_foto_pilihan(tmp_path):
+    _img(tmp_path / "media/renditions/preview/m1.jpg")
     _img(tmp_path / "media/renditions/preview/x.jpg")
     item = _item(renditions={"preview": "media/renditions/preview/x.jpg"})
-    assert resolve_media_path(item, tmp_path)[0].name == "x.jpg"
+    assert resolve_media_path(item, tmp_path)[0].name == "m1.jpg"
 
 
 @pytest.mark.parametrize("bad", ["../../etc/passwd", "/etc/passwd", "media/../../outside.jpg"])
 def test_path_traversal_ditolak(tmp_path, bad):
-    path, err = resolve_media_path(_item(renditions={"print": bad}), tmp_path)
+    path, err = resolve_media_path(_item(bad), tmp_path)
     assert path is None
     assert err["code"] == "INVALID_PATH"
     assert set(err) == {"code", "message", "details"}
 
 
 def test_file_hilang_media_not_found(tmp_path):
-    path, err = resolve_media_path(_item(original_path="media/originals/zz/hilang.jpg"), tmp_path)
+    path, err = resolve_media_path(_item(path="media/originals/zz/hilang.jpg"), tmp_path)
     assert path is None
     assert err["code"] == "MEDIA_NOT_FOUND"
     assert err["details"]["media_id"] == "m1"
@@ -102,60 +100,39 @@ def test_fit_dimensi_nol_atau_negatif_ditolak(args):
         fit_image_box(*args)
 
 
-def _print_item(path):
-    return _item(renditions={"print": path})
+@pytest.mark.parametrize(
+    "size,orientation,ratio",
+    [((900, 450), None, 2.0), ((450, 900), None, 0.5), ((40, 20), 6, 0.5)],
+)
+def test_rasio_foto_dan_rotasi_exif(tmp_path, size, orientation, ratio):
+    _img(tmp_path / "media/renditions/print/m1.jpg", size=size, exif_orientation=orientation)
+    photo = prepare_media_item(_item(), tmp_path)
+    images, errors = renderer._media_flowable(photo)
+    assert errors == []
+    assert images[0].drawWidth / images[0].drawHeight == pytest.approx(ratio)
 
 
-def test_draw_landscape_dan_portrait_aspect_terjaga(tmp_path):
-    _img(tmp_path / "media/renditions/print/l.jpg", size=(400, 200))
-    _img(tmp_path / "media/renditions/print/p.jpg", size=(200, 400))
-    for name, ratio in (("l", 2.0), ("p", 0.5)):
-        c = MagicMock()
-        assert (
-            draw_media_item(
-                c, _print_item(f"media/renditions/print/{name}.jpg"), (0, 0, 300, 300), tmp_path
-            )
-            is None
-        )
-        w, h = c.drawImage.call_args.kwargs["width"], c.drawImage.call_args.kwargs["height"]
-        assert w / h == pytest.approx(ratio)
-
-
-def test_draw_exif_rotated_ditranspose(tmp_path):
-
-    _img(tmp_path / "media/renditions/print/hp.jpg", size=(40, 20), exif_orientation=6)
-    c = MagicMock()
-    assert (
-        draw_media_item(c, _print_item("media/renditions/print/hp.jpg"), (0, 0, 300, 300), tmp_path)
-        is None
+def _render(tmp_path, monkeypatch, items):
+    monkeypatch.setattr(
+        renderer, "prepare_media_batch", partial(prepare_media_batch, data_dir=tmp_path)
     )
-    kw = c.drawImage.call_args.kwargs
-    assert kw["width"] / kw["height"] == pytest.approx(0.5)
+    out = tmp_path / "portfolio.pdf"
+    portfolio = {"id": "p1", "title": "Foto", "items": items}
+    result = renderer.render_portfolio_to_pdf("p1", str(out), portfolio_data=portfolio)
+    pdf = out.read_bytes()
+    assert pdf.startswith(b"%PDF-") and pdf.rstrip().endswith(b"%%EOF")
+    return pdf, result["errors"]
 
 
-def test_partial_failure_pdf_tetap_valid_dan_error_per_item(tmp_path):
-    _img(tmp_path / "media/renditions/print/ok.jpg")
-    (tmp_path / "media/originals/a").mkdir(parents=True, exist_ok=True)
-    (tmp_path / "media/renditions/print/kosong.jpg").write_bytes(b"")
-    (tmp_path / "media/renditions/print/teks.jpg").write_text("bukan gambar sama sekali")
-    items = [
-        _print_item("media/renditions/print/ok.jpg"),
-        _print_item("media/renditions/print/hilang.jpg"),
-        _print_item("media/renditions/print/kosong.jpg"),
-        _print_item("media/renditions/print/teks.jpg"),
-    ]
+def test_partial_failure_pdf_tetap_valid_dan_error_per_item(tmp_path, monkeypatch):
+    folder = tmp_path / "media/renditions/print"
+    _img(folder / "ok.jpg")
+    (folder / "kosong.jpg").write_bytes(b"")
+    (folder / "teks.jpg").write_text("bukan gambar")
+    items = [_item(name) for name in ("ok", "hilang", "kosong", "teks")]
 
-    out = tmp_path / "out.pdf"
-    c = canvas.Canvas(str(out), pagesize=A4)
-    errors = []
-    for it in items:
-        err = draw_media_item(c, it, (50, 300, 495, 450), tmp_path)
-        if err:
-            errors.append(err)
-        c.showPage()
-    c.save()
-
-    assert out.read_bytes().startswith(b"%PDF-")
+    pdf, errors = _render(tmp_path, monkeypatch, items)
+    assert (folder / "ok.jpg").read_bytes() in pdf
     assert [e["code"] for e in errors] == ["MEDIA_NOT_FOUND", "MEDIA_CORRUPT", "MEDIA_CORRUPT"]
     assert all(set(e) == {"code", "message", "details"} for e in errors)
     assert errors[1]["details"]["file"] == "kosong.jpg"
@@ -165,7 +142,7 @@ def test_batch_urutan_identik_dan_partial_failure_1_vs_2_worker(tmp_path):
     _img(tmp_path / "media/renditions/print/s.jpg", size=(40, 20))
     _img(tmp_path / "media/renditions/print/t.jpg", size=(20, 60))
     (tmp_path / "media/renditions/print/rusak.jpg").write_text("bukan gambar")
-    items = [_print_item(f"media/renditions/print/{n}.jpg") for n in ("s", "hilang", "rusak", "t")]
+    items = [_item(n) for n in ("s", "hilang", "rusak", "t")]
 
     seq = prepare_media_batch(items, tmp_path, max_workers=1)
     par = prepare_media_batch(items, tmp_path, max_workers=2)
@@ -181,36 +158,27 @@ def test_batch_urutan_identik_dan_partial_failure_1_vs_2_worker(tmp_path):
     assert prepare_media_batch([], tmp_path) == []
 
 
-def test_draw_prepared_media_pdf_valid_dan_aspect_terjaga(tmp_path):
-    _img(tmp_path / "media/renditions/print/p.jpg", size=(200, 400))
-    prepared = prepare_media_item(_print_item("media/renditions/print/p.jpg"), tmp_path)
-    c = MagicMock()
-    assert draw_prepared_media(c, prepared, (0, 0, 300, 300)) is None
-    kw = c.drawImage.call_args.kwargs
-    assert kw["width"] / kw["height"] == pytest.approx(0.5)
+@pytest.mark.parametrize("missing_data", [None, {}, {"id": "m1"}])
+def test_pdf_hanya_memuat_foto_dengan_referensi_valid(tmp_path, monkeypatch, missing_data):
+    folder = tmp_path / "media/renditions/print"
+    _img(folder / "m1.jpg", color="blue")
+    _img(folder / "m2.jpg", color="red")
+    selected = _item("m1", renditions={"print": "media/renditions/print/m2.jpg"})
+    missing = {"ref_type": "media", "ref_id": "m2", "item_order": 2, "data": missing_data}
 
-    out = tmp_path / "p.pdf"
-    pdf = canvas.Canvas(str(out), pagesize=A4)
-    assert draw_prepared_media(pdf, prepared, (50, 300, 495, 450)) is None
-    err = draw_prepared_media(
-        pdf,
-        prepare_media_item(_print_item("media/renditions/print/hilang.jpg"), tmp_path),
-        (50, 300, 495, 450),
-    )
-    pdf.save()
-    assert err["code"] == "MEDIA_NOT_FOUND"
-    assert out.read_bytes().startswith(b"%PDF-")
+    pdf, errors = _render(tmp_path, monkeypatch, [selected, missing])
+    assert (folder / "m1.jpg").read_bytes() in pdf
+    assert (folder / "m2.jpg").read_bytes() not in pdf
+    assert len(errors) == 1
+    assert errors[0]["code"] == "ITEM_UNAVAILABLE"
+    assert errors[0]["details"] == {"ref_id": "m2", "item_order": 2}
 
 
 def test_downscale_proporsional_dan_tanpa_upscale(tmp_path):
     _img(tmp_path / "media/renditions/print/besar.jpg", size=(3000, 1500))
     _img(tmp_path / "media/renditions/print/kecil.jpg", size=(40, 20))
-    besar = prepare_media_item(
-        _print_item("media/renditions/print/besar.jpg"), tmp_path, max_dim=1000
-    )
-    kecil = prepare_media_item(
-        _print_item("media/renditions/print/kecil.jpg"), tmp_path, max_dim=1000
-    )
+    besar = prepare_media_item(_item("besar"), tmp_path, max_dim=1000)
+    kecil = prepare_media_item(_item("kecil"), tmp_path, max_dim=1000)
     assert (besar.width, besar.height) == (1000, 500)
     assert (kecil.width, kecil.height) == (40, 20)
     assert Image.open(io.BytesIO(besar.image_bytes)).size == (1000, 500)
@@ -238,8 +206,11 @@ def test_print_korup_turun_ke_preview(tmp_path):
     ],
 )
 def test_tolak_path_yang_menyamar_sebagai_print(tmp_path, rel):
-    path, error = resolve_media_path(_print_item(rel), tmp_path)
-    assert path is None and error["code"] == "INVALID_PATH"
+    _img(tmp_path / "media/renditions/thumbnail/m1.jpg")
+    _img(tmp_path / "media/originals/ab/m1.jpg")
+    item = _item(renditions={"print": rel})
+    path, error = resolve_media_path(item, tmp_path)
+    assert path is None and error["code"] == "MEDIA_NOT_FOUND"
 
 
 def test_media_id_mengikuti_ref_id(tmp_path):

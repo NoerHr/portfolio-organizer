@@ -175,16 +175,21 @@ def test_job_tidak_ditemukan_setelah_database_diganti(tmp_path, monkeypatch):
     manager.restore_job.assert_not_called()
 
 
-def test_antrean_penuh_menolak_sebelum_membuat_job(client, monkeypatch, no_job):
-    from threading import BoundedSemaphore
-
-    monkeypatch.setattr(service, "_slots", BoundedSemaphore(0))
+def test_ekspor_mendapat_job_id_tanpa_menunggu_worker_selesai(client, monkeypatch):
+    job_ids = [str(uuid4()) for _ in range(7)]
+    submit = Mock()
+    monkeypatch.setattr(service._executor, "submit", submit)
+    monkeypatch.setattr(service.manager, "create_job", Mock(side_effect=job_ids))
     monkeypatch.setattr(
         service.portfolios,
         "get_portfolio",
         lambda pid: {"id": pid, "title": "Uji", "items": [{"ref_type": "story"}]},
     )
-    _check_error(_post(client), 503, "EXPORT_BUSY")
+    for job_id in job_ids:
+        response = _post(client)
+        assert response.status_code == 202, response.text
+        assert response.json() == {"job_id": job_id}
+    assert submit.call_count == len(job_ids)
 
 
 def test_swagger_export(client):

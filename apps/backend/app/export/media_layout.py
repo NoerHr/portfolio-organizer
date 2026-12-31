@@ -4,26 +4,23 @@ from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 from multiprocessing import get_context
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from PIL import Image, ImageOps
-from reportlab.lib.utils import ImageReader
 
 from app.db import DATA_DIR
 
 _TIERS = ("print", "preview")
 _MAX_BYTES = 32 * 1024 * 1024
 _MAX_SIDE = 4096
+_EXIF_ORIENTATION = 274
+_MAX_PHOTO_WORKERS = 4
 
 
 def _error(code: str, message: str, **details: Any) -> dict[str, Any]:
     return {"code": code, "message": message, "details": details}
-
-
-def _media_id(item: dict) -> str:
-    data = item["data"] if isinstance(item.get("data"), dict) else item
-    return str(item.get("ref_id") or data.get("id") or "")
 
 
 def resolve_media_path(
@@ -31,32 +28,22 @@ def resolve_media_path(
     data_dir: Path = DATA_DIR,
     prefer_tiers: tuple[str, ...] = _TIERS,
 ) -> tuple[Path | None, dict[str, Any] | None]:
-    src = item["data"] if isinstance(item.get("data"), dict) else item
-    media_id = _media_id(item)
-    renditions = src.get("renditions") or {}
-    base = Path(data_dir).resolve()
+    media_id = item.get("ref_id")
     invalid = _error("INVALID_PATH", "Lokasi file foto tidak valid.", media_id=media_id)
-    if not isinstance(renditions, dict) or any(c in media_id for c in ("/", "\\", ":", "\0")):
+    if (
+        not isinstance(media_id, str)
+        or not media_id
+        or any(c in media_id for c in ("/", "\\", ":", "\0"))
+    ):
         return None, invalid
 
+    root = Path(data_dir).resolve() / "media" / "renditions"
     for tier in prefer_tiers:
         if tier not in _TIERS:
             continue
-        folder = base / "media" / "renditions" / tier
-        rel = renditions.get(tier)
-        if rel is None and media_id:
-            rel = f"media/renditions/{tier}/{media_id}.jpg"
-        if rel is None:
-            continue
-        if not isinstance(rel, str) or "\0" in rel or PureWindowsPath(rel).anchor or ":" in rel:
-            return None, invalid
-        path = base / rel.replace("\\", "/")
+        path = root / tier / f"{media_id}.jpg"
         try:
-            if (
-                not path.is_relative_to(folder)
-                or path != path.resolve()
-                or path.suffix.lower() not in (".jpg", ".jpeg")
-            ):
+            if path != path.resolve():
                 return None, invalid
             if path.is_file():
                 return path, None
@@ -78,18 +65,6 @@ def fit_image_box(
     return box_x + (box_w - w) / 2, box_y + (box_h - h) / 2, w, h
 
 
-def _placeholder(c, box: tuple[float, float, float, float], label: str) -> None:
-    x, y, w, h = box
-    c.saveState()
-    c.setStrokeGray(0.7)
-    c.setLineWidth(0.5)
-    c.rect(x, y, w, h)
-    c.setFillGray(0.5)
-    c.setFont("Helvetica", 9)
-    c.drawCentredString(x + w / 2, y + h / 2, label)
-    c.restoreState()
-
-
 @dataclass
 class PreparedMedia:
     image_bytes: bytes | None
@@ -108,7 +83,8 @@ def _decode(path: Path, media_id: str, max_dim: int) -> PreparedMedia:
         if max(image.size) > _MAX_SIDE:
             raise ValueError("Resolusi foto terlalu tinggi")
         image.load()
-        if image.mode != "RGB" or image.getexif().get(274, 1) != 1 or max(image.size) > max_dim:
+        orientation = image.getexif().get(_EXIF_ORIENTATION, 1)
+        if image.mode != "RGB" or orientation != 1 or max(image.size) > max_dim:
             image = ImageOps.exif_transpose(image).convert("RGB")
             image.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
             buffer = io.BytesIO()
@@ -120,7 +96,7 @@ def _decode(path: Path, media_id: str, max_dim: int) -> PreparedMedia:
 def prepare_media_item(
     item: dict[str, Any], data_dir: Path = DATA_DIR, max_dim: int = 2000
 ) -> PreparedMedia:
-    media_id = _media_id(item)
+    media_id = item.get("ref_id")
     failure = None
     for tier in _TIERS:
         path, error = resolve_media_path(item, data_dir, (tier,))
@@ -152,7 +128,7 @@ def prepare_media_batch(
     if len(items) == 1:
         return [prepare_media_item(items[0], data_dir, max_dim)]
 
-    workers = min(max_workers or os.cpu_count() or 1, len(items), 4)
+    workers = min(max_workers or os.cpu_count() or 1, len(items), _MAX_PHOTO_WORKERS)
     pending = {}
     results = {}
     remaining = iter(enumerate(items))
@@ -166,140 +142,139 @@ def prepare_media_batch(
                 if entry is None:
                     break
                 index, item = entry
-                pending[pool.submit(prepare_media_item, item, data_dir, max_dim)] = index
+                task = pool.submit(prepare_media_item, item, data_dir, max_dim)
+                pending[task] = index
             done, _ = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
             for task in done:
-                results[pending.pop(task)] = task.result()
+                index = pending.pop(task)
+                results[index] = task.result()
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
     return [results[i] for i in range(len(items))]
 
 
-def draw_prepared_media(
-    c, prepared: PreparedMedia, box: tuple[float, float, float, float]
-) -> dict[str, Any] | None:
-    if prepared.error:
-        label = (
-            "Media rusak" if prepared.error["code"] == "MEDIA_CORRUPT" else "Media tidak tersedia"
-        )
-        _placeholder(c, box, label)
-        return prepared.error
-    x, y, w, h = fit_image_box(prepared.width, prepared.height, *box)
-    c.drawImage(ImageReader(io.BytesIO(prepared.image_bytes)), x, y, width=w, height=h)
-    return None
-
-
-def draw_media_item(
-    c, item: dict[str, Any], box: tuple[float, float, float, float], data_dir: Path = DATA_DIR
-) -> dict[str, Any] | None:
-    return draw_prepared_media(c, prepare_media_item(item, data_dir), box)
-
-
-def _benchmark(n: int = 48, size: tuple[int, int] = (1920, 1200)) -> None:
+def _benchmark_portfolio(base: Path, photo_count: int, size: tuple[int, int]) -> dict:
     import random
     import sqlite3
-    import statistics
-    import tempfile
-    import time
     from contextlib import closing
     from uuid import UUID
 
-    from app.export.renderer import _media_flowable, render_portfolio_to_pdf
     from app.models.migrate import init_schema
 
-    with tempfile.TemporaryDirectory() as tmp:
-        base = Path(tmp)
-        with closing(sqlite3.connect(base / "library.db")) as conn:
-            conn.execute("PRAGMA journal_mode=WAL")
-            init_schema(conn)
-            conn.executemany(
-                "INSERT INTO activities(id, type, title, date) VALUES (?, 'training', ?, ?)",
-                [
-                    (
-                        str(UUID(int=i + 1)),
-                        f"Aktivitas {i + 1}",
-                        f"{2022 + i // 60}-{i % 12 + 1:02}-01",
-                    )
-                    for i in range(300)
-                ],
-            )
-            conn.commit()
-        originals = base / "media" / "originals"
-        originals.mkdir(parents=True)
-        small = io.BytesIO()
-        Image.new("RGB", (32, 24)).save(small, "JPEG")
-        rng = random.Random(6)
-        items = []
-        for i in range(30_000):
-            ref = str(UUID(int=i + 301))
-            original = originals / f"{ref}.jpg"
-            if i >= n:
-                original.write_bytes(small.getvalue())
-                continue
-            tier = _TIERS[i % 2]
-            dest = base / "media" / "renditions" / tier / original.name
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            image = Image.frombytes("RGB", size, rng.randbytes(size[0] * size[1] * 3))
-            image.save(original, "JPEG", quality=90)
-            image.save(dest, "JPEG", quality=85)
-            items.append(
-                {
-                    "ref_type": "media",
-                    "ref_id": ref,
-                    "item_order": i + 1,
-                    "data": {
-                        "id": ref,
-                        "activity_id": str(UUID(int=i % 300 + 1)),
-                        "path": original.relative_to(base).as_posix(),
-                    },
-                }
-            )
+    with closing(sqlite3.connect(base / "library.db")) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        init_schema(conn)
+        conn.executemany(
+            "INSERT INTO activities(id, type, title, date) VALUES (?, 'training', ?, ?)",
+            [
+                (
+                    str(UUID(int=i + 1)),
+                    f"Aktivitas {i + 1}",
+                    f"{2022 + i // 60}-{i % 12 + 1:02}-01",
+                )
+                for i in range(300)
+            ],
+        )
+        conn.commit()
+    originals = base / "media" / "originals"
+    originals.mkdir(parents=True)
+    small = io.BytesIO()
+    Image.new("RGB", (32, 24)).save(small, "JPEG")
+    rng = random.Random(6)
+    items = []
+    for i in range(30_000):
+        ref = str(UUID(int=i + 301))
+        original = originals / f"{ref}.jpg"
+        if i >= photo_count:
+            original.write_bytes(small.getvalue())
+            continue
+        tier = _TIERS[i % len(_TIERS)]
+        dest = base / "media" / "renditions" / tier / original.name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        image = Image.frombytes("RGB", size, rng.randbytes(size[0] * size[1] * 3))
+        image.save(original, "JPEG", quality=90)
+        image.save(dest, "JPEG", quality=85)
+        items.append(
+            {
+                "ref_type": "media",
+                "ref_id": ref,
+                "item_order": i + 1,
+                "data": {
+                    "id": ref,
+                    "activity_id": str(UUID(int=i % 300 + 1)),
+                    "path": original.relative_to(base).as_posix(),
+                },
+            }
+        )
+    return {"title": "Portfolio CASIO", "id": str(UUID(int=31000)), "items": items}
 
-        portfolio = {"title": "Portfolio CASIO", "id": str(UUID(int=31000)), "items": items}
-        available = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else []
-        configs = [k for k in (1, 2, 4) if not available or k <= len(available)]
+
+def _time_export(base: Path, portfolio: dict, workers: int) -> tuple[float, float, float]:
+    from time import perf_counter
+
+    from app.export.renderer import _media_flowable, render_portfolio_to_pdf
+
+    items = portfolio["items"]
+    start = perf_counter()
+    batch = prepare_media_batch(items, base, max_workers=workers)
+    ready = perf_counter()
+    by_id = {photo.media_id: photo for photo in batch}
+    result = render_portfolio_to_pdf(
+        portfolio["id"],
+        str(base / "benchmark.pdf"),
+        on_progress=lambda percent: None,
+        portfolio_data=portfolio,
+        media_builder=lambda item: _media_flowable(by_id[item["ref_id"]]),
+    )
+    end = perf_counter()
+    if result["errors"] or len(by_id) != len(items):
+        raise RuntimeError("Ada foto yang gagal diproses saat benchmark")
+    return ready - start, end - ready, end - start
+
+
+def _benchmark(n: int = 48, size: tuple[int, int] = (1920, 1200)) -> None:
+    import statistics
+
+    available = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else []
+    configs = [workers for workers in (1, 2, 4) if not available or workers <= len(available)]
+    times = {workers: [] for workers in configs}
+    with TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        portfolio = _benchmark_portfolio(base, n, size)
+        if len(portfolio["items"]) != n:
+            raise RuntimeError("Ada foto yang gagal diproses saat benchmark")
         print(
             f"300 aktivitas (2022-2026), 30.000 foto, {n} foto dipilih untuk PDF, "
             f"ukuran {size[0]} x {size[1]} piksel, CPU {available or 'sesuai pengaturan sistem'}"
         )
-        times = {k: [] for k in configs}
         try:
             for round_no in range(3):
                 for workers in configs[round_no:] + configs[:round_no]:
                     if available:
                         os.sched_setaffinity(0, available[:workers])
-                    start = time.perf_counter()
-                    batch = prepare_media_batch(items, base, max_workers=workers)
-                    ready = time.perf_counter()
-                    by_ref = {p.media_id: p for p in batch}
-                    result = render_portfolio_to_pdf(
-                        portfolio["id"],
-                        str(base / "benchmark.pdf"),
-                        lambda progress: None,
-                        portfolio_data=portfolio,
-                        media_builder=lambda item, refs=by_ref: _media_flowable(
-                            refs[item["ref_id"]]
-                        ),
-                    )
-                    end = time.perf_counter()
-                    if result["errors"] or len(by_ref) != n:
-                        raise RuntimeError("Ada foto yang gagal diproses saat benchmark")
-                    times[workers].append((ready - start, end - ready, end - start))
+                    timing = _time_export(base, portfolio, workers)
+                    times[workers].append(timing)
+                    prepare, compose, total = timing
                     print(
-                        f"run={round_no + 1} workers={workers} prepare={ready - start:.4f} compose={end - ready:.4f} total={end - start:.4f}",
+                        f"run={round_no + 1} workers={workers} prepare={prepare:.4f} "
+                        f"compose={compose:.4f} total={total:.4f}",
                         flush=True,
                     )
-                    del batch, by_ref
         finally:
             if available:
                 os.sched_setaffinity(0, available)
 
-        medians = {k: [statistics.median(col) for col in zip(*runs)] for k, runs in times.items()}
-        print("Workers   Prepare(s)   Compose(s)   Total(s)   Speedup")
-        for k, (prepare, compose, total) in medians.items():
-            print(
-                f"{k:>7}   {prepare:10.4f}   {compose:10.4f}   {total:8.4f}   {medians[1][2] / total:6.2f}x"
-            )
+    medians = {
+        workers: [statistics.median(column) for column in zip(*runs)]
+        for workers, runs in times.items()
+    }
+    baseline = medians[1][2]
+    print("Workers   Prepare(s)   Compose(s)   Total(s)   Speedup")
+    for workers, (prepare, compose, total) in medians.items():
+        print(
+            f"{workers:>7}   {prepare:10.4f}   {compose:10.4f}   {total:8.4f}   "
+            f"{baseline / total:6.2f}x"
+        )
 
 
 if __name__ == "__main__":

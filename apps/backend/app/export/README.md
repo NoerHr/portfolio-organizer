@@ -21,7 +21,7 @@ Untuk membatalkan ekspor, kirim `POST /jobs/{job_id}/cancel`. Status job berubah
 ## Penerapan PDC (SPEC §8)
 
 - **Process pool.** Setiap ekspor memakai maksimal empat worker untuk menyiapkan foto secara paralel. Satu proses menyusun halaman sesuai urutan di portofolio, terlepas dari foto mana yang selesai lebih dulu.
-- **Satu mesin.** Database dan foto ada di komputer pengguna. Ekspor bisa berjalan tanpa internet atau server tambahan. Setiap proses backend bisa menjalankan dua ekspor sekaligus dan menampung empat lagi di antrean.
+- **Satu mesin.** Database dan foto ada di komputer pengguna. Ekspor bisa berjalan tanpa internet atau server tambahan. Setiap proses backend bisa menjalankan dua ekspor sekaligus. Sisanya menunggu di antrean dengan status `queued`.
 - **FTS5.** Indeks FTS5 di PDC-4 mencatat dokumen mana saja yang memuat tiap kata. Untuk sekitar 30.000 file media, pencarian cukup lewat indeks ini tanpa memeriksa semua dokumen atau membagi tugas ke beberapa proses. PDC-6 langsung memakai daftar item dari PDC-5.
 - **SQLite dan WAL.** Di SQLite, hanya satu proses yang bisa menulis ke database pada satu waktu. Dengan WAL, backend tetap bisa membaca data saat proses impor sedang menulis. Hanya proses utama yang mengirim progres ke PDC-7. Sebelum menyimpan PDF, backend mengecek ulang folder data dan job untuk mencegah file masuk ke folder yang salah saat [impor paket](https://github.com/drestanto/portfolio-organizer/issues/15#issuecomment-8220229644).
 
@@ -35,10 +35,10 @@ Benchmark dijalankan di Linux dengan Python 3.12. Ekspor diuji dengan 1, 2, dan 
 
 | Worker | Persiapan foto (detik) | Penyusunan PDF (detik) | Total (detik) | Speedup (T1/Tn) |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1,8690 | 2,8965 | 4,7656 | 1,00× |
-| 2 | 1,0881 | 2,4904 | 3,6029 | 1,32× |
-| 4 | 0,7885 | 2,6876 | 3,4761 | 1,37× |
+| 1 | 1,9925 | 3,4091 | 5,2239 | 1,00× |
+| 2 | 1,1942 | 3,6799 | 4,7660 | 1,10× |
+| 4 | 0,8881 | 2,8092 | 3,6973 | 1,41× |
 
 Waktu total dihitung sejak process pool dibuat sampai PDF selesai ditulis. Pembuatan data uji, request HTTP, dan waktu tunggu di antrean tidak ikut dihitung.
 
-Dengan empat worker, persiapan foto 2,37× lebih cepat dibandingkan dengan satu worker. Halaman PDF tetap disusun satu per satu. Waktu ekspor turun dari 4,77 detik menjadi 3,48 detik (speedup 1,37×).
+Dengan empat worker, persiapan foto 2,24× lebih cepat dibandingkan dengan satu worker. Halaman PDF tetap disusun satu per satu. Waktu ekspor turun dari 5,22 detik menjadi 3,70 detik (speedup 1,41×).
